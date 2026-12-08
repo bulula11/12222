@@ -12,22 +12,28 @@ concurrency:
   group: sukisu-nova-cas-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  DEVICE: cas
+  KERNEL_REPO: https://github.com/liyafe1997/kernel_xiaomi_sm8250_mod.git
+  KERNEL_BRANCH: android15-lineage22-mod
+  SUKISU_REF: v3.0.0
+
 jobs:
   build:
-    name: Build cas / SukiSU Nova v3.0.0
+    name: Build ${{ matrix.variant }} / SukiSU Nova v3.0.0 + KPM
     runs-on: ubuntu-22.04
-    timeout-minutes: 360
-    env:
-      DEVICE: cas
-      KERNEL_REPO: https://github.com/liyafe1997/kernel_xiaomi_sm8250_mod.git
-      KERNEL_BRANCH: android15-lineage22-mod
-      SUKISU_REF: v3.0.0
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [aosp, miui]
+
     steps:
       - uses: actions/checkout@v4
 
       - name: Free runner disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/lib/jvm
           sudo apt-get clean
           df -h
 
@@ -41,25 +47,37 @@ jobs:
             binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
           sudo ln -sf /usr/bin/clang-13 /usr/bin/clang
           sudo ln -sf /usr/bin/clang++-13 /usr/bin/clang++
-          sudo ln -sf /usr/bin/llvm-ar-13 /usr/bin/llvm-ar
-          sudo ln -sf /usr/bin/llvm-nm-13 /usr/bin/llvm-nm
-          sudo ln -sf /usr/bin/llvm-objcopy-13 /usr/bin/llvm-objcopy
-          sudo ln -sf /usr/bin/llvm-strip-13 /usr/bin/llvm-strip
-          clang --version
-          aarch64-linux-gnu-ld --version | head -n 1
-          arm-linux-gnueabi-ld --version | head -n 1
+          clang --version | head -n 1
 
-      - name: Prepare toolchain path expected by build.sh
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache_mikernel
+          key: ccache-${{ env.DEVICE }}-${{ matrix.variant }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ env.DEVICE }}-${{ matrix.variant }}-
+            ccache-${{ env.DEVICE }}-
+
+      - name: Prepare ccache and toolchain wrappers
         run: |
+          export CCACHE_DIR="$HOME/.cache/ccache_mikernel"
+          mkdir -p "$CCACHE_DIR"
+          ccache --max-size=3G
+          ccache --set-config=compiler_check=content || true
+          ccache --set-config=hash_dir=false || true
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_stat_matches" >> "$GITHUB_ENV"
+
           TC_DIR="$HOME/proton-clang/proton-clang-20210522/bin"
           mkdir -p "$TC_DIR"
-          for t in clang clang++ llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf; do
-            if [ -e "/usr/bin/$t" ]; then ln -sf "/usr/bin/$t" "$TC_DIR/$t"; fi
+          for t in llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf; do
+            if [ -e "/usr/bin/$t-13" ]; then ln -sf "/usr/bin/$t-13" "$TC_DIR/$t"
+            elif [ -e "/usr/bin/$t" ]; then ln -sf "/usr/bin/$t" "$TC_DIR/$t"; fi
           done
-          ln -sf /usr/bin/clang-13 "$TC_DIR/clang"
-          ln -sf /usr/bin/clang++-13 "$TC_DIR/clang++"
-          ls -l "$TC_DIR"
-          "$TC_DIR/clang" --version
+          printf '#!/bin/sh\nexec ccache /usr/bin/clang-13 "$@"\n' > "$TC_DIR/clang"
+          printf '#!/bin/sh\nexec ccache /usr/bin/clang++-13 "$@"\n' > "$TC_DIR/clang++"
+          chmod +x "$TC_DIR/clang" "$TC_DIR/clang++"
+          CCACHE_DIR="$CCACHE_DIR" "$TC_DIR/clang" --version | head -n 1
 
       - name: Clone kernel source
         run: |
@@ -68,74 +86,144 @@ jobs:
           echo "KERNEL_HEAD=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           git log -1 --oneline
 
-      - name: Switch SukiSU integration to SukiSU Nova v3.0.0 + enable native KPM
+      - name: Patch build.sh and defconfig (Nova + KPROBES + KPM + variant gate)
         working-directory: kernel
         run: |
           python3 - <<'PY'
           from pathlib import Path
+
           p = Path("build.sh")
           s = p.read_text()
 
-          # 1) Swap the SukiSU-Ultra integration for SukiSU Nova v3.0.0.
+          # 1) SukiSU Nova instead of SukiSU-Ultra
           old = 'curl -LSs "https://github.com/liyafe1997/SukiSU-Ultra/raw/4ff14cf0051d04209c4abd5027d99d8e7780ef5b/kernel/setup.sh" | bash -s f4863b20cc8dc0f8cc67418980f022e43014b598'
           new = 'curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" | bash -s v3.0.0'
           if old not in s:
-              raise SystemExit("target SukiSU line not found in build.sh; aborting")
+              raise SystemExit("SukiSU integration line not found in build.sh")
           s = s.replace(old, new)
 
-          # 2) Enable KPM the SukiSU Nova (built-in) way.
-          #    Nova compiles KPM into the kernel via CONFIG_KPM=y and its Kconfig
-          #    selects KALLSYMS/KALLSYMS_ALL. Set them explicitly for this
-          #    Non-GKI 4.19 kernel so KPM loads reliably.
-          if '    -e KPM\n' not in s:
-              raise SystemExit("no -e KPM config line found; aborting")
-          s = s.replace('    -e KPM\n',
-                        '    -e KPM \\\n    -e KALLSYMS \\\n    -e KALLSYMS_ALL\n')
-
-          # 3) Remove the SukiSU-Ultra binary patch_linux step. It injects KPM
-          #    into the built Image for Ultra, but Nova has KPM in-kernel;
-          #    applying the Ultra patch would corrupt/duplicate KPM.
-          lines = s.split('\n')
-          out = []
-          skipping = False
+          # 2) Drop SukiSU-Ultra binary patch_linux blocks (Nova has KPM in-kernel)
+          marker = '# Patch for SukiSU KPM support.'
           removed = 0
-          for line in lines:
-              if 'Patch for SukiSU KPM support' in line:
-                  out.append('# KPM is built into the kernel via CONFIG_KPM=y (SukiSU Nova); binary patch removed.')
-                  skipping = True
-                  removed += 1
-                  continue
-              if skipping:
-                  if line.strip() == 'fi':
-                      skipping = False
-                  continue
-              out.append(line)
-          s = '\n'.join(out)
+          while marker in s:
+              i = s.index(marker)
+              j = s.index('\nfi\n', i) + len('\nfi\n')
+              s = s[:i] + s[j:]
+              removed += 1
           if removed != 2:
-              print(f"WARNING: expected 2 patch_linux blocks, removed {removed}")
+              raise SystemExit("expected 2 patch_linux blocks, removed %d" % removed)
+
+          # 3) CONFIG_KSU depends on KPROBES && EXT4_FS -> must enable KPROBES first
+          if '    -e KSU \\\n' not in s:
+              raise SystemExit("-e KSU line not found")
+          s = s.replace('    -e KSU \\\n', '    -e KPROBES \\\n    -e KSU \\\n')
+
+          # 4) Variant gate so each matrix job only builds its own half
+          a_start = '# ------------- Building for AOSP -------------'
+          a_end   = '# ------------- End of Building for AOSP -------------'
+          m_start = '# ------------- Building for MIUI -------------'
+          for t in (a_start, a_end, m_start):
+              if t not in s:
+                  raise SystemExit("variant marker missing: %s" % t)
+
+          s = s.replace(a_start, 'if [ "${VARIANT:-both}" != "miui" ]; then  # >>> VARIANT GATE: AOSP', 1)
+          s = s.replace(a_end,   'fi  # <<< VARIANT GATE: AOSP', 1)
+          s = s.replace(m_start, 'if [ "${VARIANT:-both}" != "aosp" ]; then  # >>> VARIANT GATE: MIUI', 1)
+
+          idx = s.find('ZIP_FILENAME=Kernel_MIUI_${TARGET_DEVICE}')
+          if idx < 0:
+              raise SystemExit("MIUI packaging block not found")
+          mv_idx = s.find('mv $ZIP_FILENAME ../', idx)
+          if mv_idx < 0:
+              raise SystemExit("MIUI zip move not found")
+          end = s.find('\n', mv_idx) + 1
+          s = s[:end] + 'fi  # <<< VARIANT GATE: MIUI\n' + s[end:]
 
           p.write_text(s)
-          print("patched build.sh: SukiSU Nova v3.0.0, CONFIG_KPM+KALLSYMS, no patch_linux")
-          PY
-          echo "=== verification ==="
-          grep -n -E 'SukiSU-Nova|-e KPM|KALLSYMS|patch_linux|KPM is built' build.sh
+          print("patched build.sh: patch_linux removed =", removed)
 
-      - name: Build kernel (AOSP + MIUI, SukiSU enabled)
+          # 5) Defconfig: enable KPROBES so CONFIG_KSU (default y) becomes reachable
+          d = Path("arch/arm64/configs/cas_defconfig")
+          t = d.read_text()
+          if 'CONFIG_KPROBES=y' not in t:
+              if not t.endswith('\n'):
+                  t += '\n'
+              t += 'CONFIG_KPROBES=y\n'
+              d.write_text(t)
+              print("defconfig: appended CONFIG_KPROBES=y")
+          else:
+              print("defconfig: CONFIG_KPROBES=y already present")
+          PY
+
+          echo "--- gates ---"
+          grep -n 'VARIANT GATE' build.sh
+          echo "--- kprobes/ksu/kpm ---"
+          grep -n -E '\-e KPROBES|\-e KSU |\-e KPM' build.sh | head -12
+          echo "--- defconfig ---"
+          grep -n 'CONFIG_KPROBES' arch/arm64/configs/cas_defconfig
+          echo "--- patch_linux remaining (must be 0) ---"
+          grep -c 'patch_linux' build.sh || true
+          echo "--- setup.sh target ---"
+          grep -n 'SukiSU-Nova' build.sh
+
+      - name: Sanity check patched script
         working-directory: kernel
+        run: |
+          bash -n build.sh
+          test "$(grep -c 'patch_linux' build.sh || true)" = "0"
+          test "$(grep -c 'VARIANT GATE' build.sh)" = "4"
+          test "$(grep -c '\-e KPROBES' build.sh)" = "2"
+          test "$(grep -c 'CONFIG_KPROBES=y' arch/arm64/configs/cas_defconfig)" -ge "1"
+          echo "sanity checks passed"
+
+      - name: Build kernel (${{ matrix.variant }}, SukiSU Nova + KPM)
+        working-directory: kernel
+        env:
+          VARIANT: ${{ matrix.variant }}
         run: |
           bash build.sh "$DEVICE" ksu
 
-      - name: Collect flashable zips
+      - name: Verify KSU is actually compiled in
+        working-directory: kernel
+        run: |
+          echo "=== out/.config key symbols ==="
+          for k in KPROBES EXT4_FS KSU KPM KALLSYMS KALLSYMS_ALL; do
+            grep -E "^CONFIG_$k=|^# CONFIG_$k is not set" out/.config || echo "MISSING $k"
+          done
+
+          fail=0
+          grep -q '^CONFIG_KPROBES=y' out/.config || { echo "::error::CONFIG_KPROBES not enabled"; fail=1; }
+          grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU not enabled"; fail=1; }
+          grep -q '^CONFIG_KPM=y' out/.config || { echo "::error::CONFIG_KPM not enabled"; fail=1; }
+          grep -q '^CONFIG_KALLSYMS_ALL=y' out/.config || { echo "::error::CONFIG_KALLSYMS_ALL not enabled"; fail=1; }
+
+          echo "=== built kernelsu objects ==="
+          find out -path '*kernelsu*' -name '*.o' | head -10
+          count=$(find out -path '*kernelsu*' -name '*.o' | wc -l)
+          echo "kernelsu object count: $count"
+          if [ "$count" -eq 0 ]; then echo "::error::no kernelsu objects compiled"; fail=1; fi
+
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::KSU integration failed - refusing to publish a rootless kernel"
+            exit 1
+          fi
+          echo "KSU/KPM integration verified for ${{ matrix.variant }}"
+
+      - name: Show ccache statistics
+        if: always()
+        run: ccache --show-stats || true
+
+      - name: Collect flashable zip
         run: |
           mkdir -p artifacts
-          find kernel -maxdepth 1 -type f -name 'Kernel_*.zip' -print -exec cp {} artifacts/ \;
+          find kernel -maxdepth 1 -name 'Kernel_*.zip' -print -exec cp {} artifacts/ \;
           ls -lh artifacts
           test -n "$(find artifacts -name '*.zip' -print -quit)"
 
-      - name: Upload build artifacts
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cas-sukisu-nova-v3.0.0-kpm
+          name: cas-sukisu-nova-v3.0.0-kpm-${{ matrix.variant }}
           path: artifacts/*.zip
           retention-days: 30
           if-no-files-found: error
@@ -144,8 +232,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="cas-sukisu-nova-$(date +%Y%m%d%H%M)-${GITHUB_RUN_NUMBER}-kpm"
+          TAG="cas-sukisu-nova-kpm-$(date +%Y%m%d%H%M)-${GITHUB_RUN_NUMBER}-${{ matrix.variant }}"
           gh release create "$TAG" artifacts/*.zip \
-            --title "Xiaomi 10 Ultra (cas) / SukiSU Nova v3.0.0 + KPM" \
-            --notes "Kernel source: ${KERNEL_REPO}@${KERNEL_HEAD}; SukiSU: SukiSU-Nova/SukiSU-Nova v3.0.0 (self-hosted Gitea source); KPM: built-in via CONFIG_KPM=y + CONFIG_KALLSYMS=y + CONFIG_KALLSYMS_ALL=y (Ultra patch_linux removed); AOSP + MIUI variants included; Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --title "Xiaomi 10 Ultra (cas) ${{ matrix.variant }} / SukiSU Nova v3.0.0 + KPM" \
+            --notes "Variant: ${{ matrix.variant }}. Kernel: ${KERNEL_REPO}@${KERNEL_HEAD}. SukiSU: SukiSU-Nova v3.0.0 (setup.sh). Root cause fixed: CONFIG_KSU depends on KPROBES && EXT4_FS, KPROBES was missing -> CONFIG_KPROBES=y added, so CONFIG_KSU/KPM now actually build. KPM built in-kernel (SukiSU-Ultra patch_linux removed). CI verified: CONFIG_KSU=y, CONFIG_KPM=y, kernelsu objects compiled. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             --repo "$GITHUB_REPOSITORY"
