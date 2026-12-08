@@ -1,0 +1,115 @@
+name: Build SukiSU Nova for Xiaomi 10 Ultra (cas)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sukisu-nova-cas-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build cas / SukiSU Nova v3.0.0
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      DEVICE: cas
+      KERNEL_REPO: https://github.com/liyafe1997/kernel_xiaomi_sm8250_mod.git
+      KERNEL_BRANCH: android15-lineage22-mod
+      SUKISU_REF: v3.0.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libelf-dev libssl-dev libncurses-dev zlib1g-dev \
+            xz-utils zip unzip curl wget ccache git ca-certificates \
+            clang-13 llvm-13 lld-13 \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+          sudo ln -sf /usr/bin/clang-13 /usr/bin/clang
+          sudo ln -sf /usr/bin/clang++-13 /usr/bin/clang++
+          sudo ln -sf /usr/bin/llvm-ar-13 /usr/bin/llvm-ar
+          sudo ln -sf /usr/bin/llvm-nm-13 /usr/bin/llvm-nm
+          sudo ln -sf /usr/bin/llvm-objcopy-13 /usr/bin/llvm-objcopy
+          sudo ln -sf /usr/bin/llvm-strip-13 /usr/bin/llvm-strip
+          clang --version
+          aarch64-linux-gnu-ld --version | head -n 1
+          arm-linux-gnueabi-ld --version | head -n 1
+
+      - name: Prepare toolchain path expected by build.sh
+        run: |
+          TC_DIR="$HOME/proton-clang/proton-clang-20210522/bin"
+          mkdir -p "$TC_DIR"
+          for t in clang clang++ llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf; do
+            if [ -e "/usr/bin/$t" ]; then ln -sf "/usr/bin/$t" "$TC_DIR/$t"; fi
+          done
+          ln -sf /usr/bin/clang-13 "$TC_DIR/clang"
+          ln -sf /usr/bin/clang++-13 "$TC_DIR/clang++"
+          ls -l "$TC_DIR"
+          "$TC_DIR/clang" --version
+
+      - name: Clone kernel source
+        run: |
+          git clone --depth=1 --branch "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
+          cd kernel
+          echo "KERNEL_HEAD=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --oneline
+
+      - name: Switch SukiSU integration to SukiSU Nova v3.0.0
+        working-directory: kernel
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("build.sh")
+          s = p.read_text()
+          old = 'curl -LSs "https://github.com/liyafe1997/SukiSU-Ultra/raw/4ff14cf0051d04209c4abd5027d99d8e7780ef5b/kernel/setup.sh" | bash -s f4863b20cc8dc0f8cc67418980f022e43014b598'
+          new = 'curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" | bash -s v3.0.0'
+          if old not in s:
+              raise SystemExit("target SukiSU line not found in build.sh; aborting")
+          p.write_text(s.replace(old, new))
+          print("patched build.sh to SukiSU Nova v3.0.0")
+          PY
+          grep -n 'SukiSU-Nova' build.sh
+
+      - name: Build kernel (AOSP + MIUI, SukiSU enabled)
+        working-directory: kernel
+        run: |
+          bash build.sh "$DEVICE" ksu
+
+      - name: Collect flashable zips
+        run: |
+          mkdir -p artifacts
+          find kernel -maxdepth 1 -type f -name 'Kernel_*.zip' -print -exec cp {} artifacts/ \;
+          ls -lh artifacts
+          test -n "$(find artifacts -name '*.zip' -print -quit)"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cas-sukisu-nova-v3.0.0
+          path: artifacts/*.zip
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="cas-sukisu-nova-$(date +%Y%m%d%H%M)-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" artifacts/*.zip \
+            --title "Xiaomi 10 Ultra (cas) / SukiSU Nova v3.0.0" \
+            --notes "Kernel source: ${KERNEL_REPO}@${KERNEL_HEAD}; SukiSU: SukiSU-Nova/SukiSU-Nova v3.0.0; KPM patch: patch_linux 0.12.0; Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --repo "$GITHUB_REPOSITORY"
