@@ -19,3 +19,9 @@ This repository hosts a GitHub Actions workflow that builds a flashable AnyKerne
 - MIUI/HyperOS users must flash the `Kernel_MIUI_cas_*` variant.
 - AOSP ROM users must flash the `Kernel_AOSP_cas_*` variant.
 - The zip does not replace `dtbo`. Keep the stock or ROM-provided `dtbo`.
+
+## Build target
+
+- Device: Xiaomi 10 Ultra (`cas`)
+- Kernel branch: `android15-lineage22-mod`
+- SukiSU: `v3.0.0`
