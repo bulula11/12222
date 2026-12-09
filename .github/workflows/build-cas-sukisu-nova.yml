@@ -1,8 +1,6 @@
 name: Build SukiSU Nova for Xiaomi 10 Ultra (cas)
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
