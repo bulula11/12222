@@ -91,6 +91,47 @@ jobs:
           echo "KERNEL_HEAD=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           git log -1 --oneline
 
+      - name: Integrate NoMount v2.3.1 (VFS path redirection)
+        run: |
+          git clone --depth=1 --branch v2.3.1 https://github.com/maxsteeel/nomount.git /tmp/nomount-src
+          cd /tmp/nomount-src
+          echo "NOMOUNT_HEAD=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --oneline
+          cd "$GITHUB_WORKSPACE/kernel"
+          mkdir -p fs/nomount
+          for f in Kconfig Makefile nomount.c nomount.h; do
+            cp -f "/tmp/nomount-src/kernel/src/$f" fs/nomount/
+            echo "copied $f"
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+
+          k = Path("fs/Kconfig")
+          s = k.read_text()
+          if 'source "fs/nomount/Kconfig"' not in s:
+              idx = s.rfind('endmenu')
+              if idx < 0:
+                  raise SystemExit("no endmenu in fs/Kconfig")
+              k.write_text(s[:idx] + 'source "fs/nomount/Kconfig"\n' + s[idx:])
+              print("fs/Kconfig: source line inserted")
+          else:
+              print("fs/Kconfig: already present")
+
+          m = Path("fs/Makefile")
+          s = m.read_text()
+          if 'nomount' not in s:
+              if not s.endswith('\n'):
+                  s += '\n'
+              m.write_text(s + '\nobj-$(CONFIG_NOMOUNT) += nomount/\n')
+              print("fs/Makefile: obj line appended")
+          else:
+              print("fs/Makefile: already present")
+          PY
+          echo "--- fs/nomount ---"
+          ls -l fs/nomount
+          echo "--- wiring ---"
+          grep -n 'nomount' fs/Kconfig fs/Makefile
+
       - name: Patch variant gate and enable KPROBES / MANUAL_HOOK
         working-directory: kernel
         run: |
@@ -132,16 +173,21 @@ jobs:
           print("patched build.sh (KPROBES + MANUAL_HOOK + variant gate)")
 
           # 3) Defconfig: KPROBES is absent from cas_defconfig, KSU depends on it.
+          #    Also pin NoMount (Kconfig defaults to y, but be explicit) and KEYS it selects.
           d = Path("arch/arm64/configs/cas_defconfig")
           t = d.read_text()
-          if 'CONFIG_KPROBES=y' not in t:
-              if not t.endswith('\n'):
-                  t += '\n'
-              t += 'CONFIG_KPROBES=y\n'
+          if not t.endswith('\n'):
+              t += '\n'
+          appended = []
+          for opt in ('CONFIG_KPROBES=y', 'CONFIG_NOMOUNT=y', 'CONFIG_KEYS=y'):
+              if opt not in t:
+                  t += opt + '\n'
+                  appended.append(opt)
+          if appended:
               d.write_text(t)
-              print("defconfig: appended CONFIG_KPROBES=y")
+              print("defconfig: appended " + " ".join(appended))
           else:
-              print("defconfig: CONFIG_KPROBES=y already present")
+              print("defconfig: all options already present")
           PY
 
           echo "--- gates ---"
@@ -160,6 +206,10 @@ jobs:
           test "$(grep -c 'VARIANT GATE' build.sh)" = "4"
           test "$(grep -c '\-e KPROBES' build.sh)" = "2"
           test "$(grep -c 'CONFIG_KPROBES=y' arch/arm64/configs/cas_defconfig)" -ge "1"
+          test "$(grep -c 'CONFIG_NOMOUNT=y' arch/arm64/configs/cas_defconfig)" -ge "1"
+          test -f fs/nomount/nomount.c
+          test "$(grep -c 'nomount' fs/Makefile)" -ge "1"
+          test "$(grep -c 'fs/nomount/Kconfig' fs/Kconfig)" -ge "1"
           test "$(grep -c 'SukiSU-Ultra' build.sh)" -ge "1"
           echo "sanity checks passed"
 
@@ -207,7 +257,7 @@ jobs:
         run: |
           cfg=out/.config
           ok=1
-          for k in CONFIG_KPROBES CONFIG_KSU CONFIG_KALLSYMS_ALL; do
+          for k in CONFIG_KPROBES CONFIG_KSU CONFIG_KALLSYMS_ALL CONFIG_NOMOUNT CONFIG_KEYS; do
             if grep -q "^$k=y" "$cfg"; then
               echo "$k=y  OK"
             else
@@ -218,13 +268,21 @@ jobs:
           if grep -q '^CONFIG_KPM=y' "$cfg"; then echo "CONFIG_KPM=y  OK (optional)"; fi
           n=$(find out -path '*kernelsu*' -name '*.o' 2>/dev/null | wc -l)
           echo "kernelsu objects: $n"
+          nn=$(find out -path '*fs/nomount*' -name '*.o' 2>/dev/null | wc -l)
+          echo "nomount objects: $nn"
+          nm=$(grep -c 'CONFIG_NOMOUNT' out/.config 2>/dev/null || true)
+          echo "nomount config lines: $nm"
           tip=$(grep -i 'KernelSU' build.log | tail -3 || true)
           echo "log hints: $tip"
           if [ "$ok" -ne 1 ] || [ "$n" -eq 0 ]; then
             echo "::error::KSU not compiled in (config ok=$ok, objects=$n)"
             exit 1
           fi
-          echo "KSU verified in kernel"
+          if [ "$nn" -eq 0 ]; then
+            echo "::error::NoMount not compiled (CONFIG_NOMOUNT=y but no object produced)"
+            exit 1
+          fi
+          echo "KSU and NoMount verified in kernel"
 
       - name: Show ccache statistics
         if: always()
@@ -253,5 +311,5 @@ jobs:
           TAG="cas-ultra-$(date +%Y%m%d%H%M)-${GITHUB_RUN_NUMBER}-${{ matrix.variant }}"
           gh release create "$TAG" artifacts/*.zip \
             --title "Xiaomi 10 Ultra (cas) / SukiSU-Ultra ${{ matrix.variant }}" \
-            --notes "Kernel: ${KERNEL_REPO}@${KERNEL_HEAD}; Root: liyafe1997/SukiSU-Ultra f4863b20 (author-adapted for this 4.19 tree); CONFIG_KPROBES=y; KSU_MANUAL_HOOK enabled; variant: ${{ matrix.variant }}; Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --notes "Kernel: ${KERNEL_REPO}@${KERNEL_HEAD}; Root: liyafe1997/SukiSU-Ultra f4863b20 (author-adapted for this 4.19 tree); NoMount v2.3.1 integrated at fs/nomount (VFS path redirection, CONFIG_NOMOUNT=y); CONFIG_KPROBES=y; KSU_MANUAL_HOOK enabled; variant: ${{ matrix.variant }}; Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             --repo "$GITHUB_REPOSITORY"
