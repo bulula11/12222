@@ -181,7 +181,72 @@ jobs:
         env:
           VARIANT: ${{ matrix.variant }}
         run: |
-          bash build.sh "$DEVICE" ksu
+          set -o pipefail
+          bash build.sh "$DEVICE" ksu 2>&1 | tee build.log
+
+      - name: Dump diagnostics on failure
+        if: always()
+        working-directory: kernel
+        run: |
+          mkdir -p diag
+          {
+            echo "=== relevant config ==="
+            for k in KPROBES KSU KPM KALLSYMS KALLSYMS_ALL EXT4_FS; do
+              grep -E "^CONFIG_$k=|^# CONFIG_$k is not set" out/.config 2>/dev/null || echo "MISSING $k"
+            done
+            echo
+            echo "=== kernelsu objects ==="
+            find out -path '*kernelsu*' -name '*.o' 2>/dev/null | head -20
+          } > diag/config.txt
+
+          {
+            echo "=== error lines ==="
+            grep -n -E "error:|fatal error|Error [0-9]|undefined reference|No such file or directory|recipe for target|No space left|Killed|internal compiler error|ld\.(bfd|lld):|out of memory" build.log 2>/dev/null | head -300
+            echo
+            echo "=== last 150 lines ==="
+            tail -n 150 build.log 2>/dev/null
+          } > diag/errors.txt
+
+          {
+            echo "=== disk ==="
+            df -h .
+            echo
+            echo "=== memory ==="
+            free -h
+            echo
+            echo "=== dmesg oom ==="
+            dmesg 2>/dev/null | grep -i -E "out of memory|oom|killed process" | tail -20
+          } > diag/env.txt 2>&1 || true
+
+          echo "--- diag/errors.txt (head) ---"
+          head -80 diag/errors.txt
+          ls -l diag
+
+          PAT='error:|fatal error|undefined reference|ld\.bfd:|ld\.lld:|No space left|Killed|internal compiler error|Error 1|Error 2'
+          grep -E "$PAT" build.log 2>/dev/null | head -8 > diag/hits.txt || true
+          if [ ! -s diag/hits.txt ]; then
+            tail -n 6 build.log > diag/hits.txt 2>/dev/null || true
+          fi
+
+          {
+            echo "## ${{ matrix.variant }} build diagnostics"
+            echo '```'
+            cat diag/hits.txt 2>/dev/null
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          while IFS= read -r line; do
+            echo "::error::$(printf '%s' "$line" | cut -c1-800)"
+          done < diag/hits.txt
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diag-${{ matrix.variant }}
+          path: kernel/diag/*
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: Verify KSU is actually compiled in
         working-directory: kernel
