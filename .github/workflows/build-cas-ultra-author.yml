@@ -141,12 +141,15 @@ jobs:
           p = Path("build.sh")
           s = p.read_text()
 
-          # 1) KPROBES first (KSU depends on it), plus manual hook fallback.
+          # 1) KPROBES first (KSU depends on it). Do NOT enable KSU_MANUAL_HOOK:
+          #    SukiSU-Ultra's manual hook is for kernels WITHOUT kprobes and needs
+          #    hand-written ksu_handle_* injection points in kernel/sys.c etc.
+          #    With kprobes present, Ultra's mainline kprobe path is correct.
           if '    -e KSU \\\n' not in s:
               raise SystemExit("-e KSU line not found")
           s = s.replace(
               '    -e KSU \\\n',
-              '    -e KPROBES \\\n    -e KSU \\\n    -e KSU_MANUAL_HOOK \\\n',
+              '    -e KPROBES \\\n    -e KSU \\\n',
           )
 
           # 2) Variant gate so each matrix job only builds its own half.
@@ -257,7 +260,7 @@ jobs:
         run: |
           cfg=out/.config
           ok=1
-          for k in CONFIG_KPROBES CONFIG_KSU CONFIG_KALLSYMS_ALL CONFIG_NOMOUNT CONFIG_KEYS; do
+          for k in CONFIG_KPROBES CONFIG_KSU CONFIG_KPM CONFIG_KALLSYMS_ALL CONFIG_NOMOUNT CONFIG_KEYS; do
             if grep -q "^$k=y" "$cfg"; then
               echo "$k=y  OK"
             else
@@ -266,6 +269,16 @@ jobs:
             fi
           done
           if grep -q '^CONFIG_KPM=y' "$cfg"; then echo "CONFIG_KPM=y  OK (optional)"; fi
+          echo "--- KSU/KPM/KPROBES config lines ---"
+          grep -E '^CONFIG_(KSU|KPM|KPROBES|KALLSYMS)' "$cfg" || true
+          if grep -q '^CONFIG_KSU_MANUAL_HOOK=y' "$cfg"; then
+            echo "::error::CONFIG_KSU_MANUAL_HOOK=y needs ksu_handle_* injection points that this tree does not have; root would silently not work"
+            exit 1
+          fi
+          if grep -q '^CONFIG_KSU=m' "$cfg"; then
+            echo "::error::CONFIG_KSU=m builds an LKM, but this tree has no LKM install path"
+            exit 1
+          fi
           n=$(find out -path '*kernelsu*' -name '*.o' 2>/dev/null | wc -l)
           echo "kernelsu objects: $n"
           nn=$(find out -path '*fs/nomount*' -name '*.o' 2>/dev/null | wc -l)
