@@ -111,6 +111,32 @@ jobs:
               echo "[compat] MODULE_IMPORT_NS lines after patch:"
               grep -n 'MODULE_IMPORT_NS' drivers/kernelsu/core/init.c || echo "  (none)"
           fi
+          # --- 4.19 compat: headers that do not exist before 5.x ---
+          fix_head() {
+              from="$1"; to="$2"
+              grep -rl "#include <$from>" drivers/kernelsu 2>/dev/null | while IFS= read -r f; do
+                  sed -i "s|#include <$from>|#include <$to>|g" "$f"
+                  echo "[compat] $f: $from -> $to"
+              done || true
+          }
+          fix_head "linux/pgtable.h"   "asm/pgtable.h"
+          fix_head "linux/minmax.h"    "linux/kernel.h"
+          fix_head "linux/hex.h"       "linux/kernel.h"
+          fix_head "linux/unaligned.h" "asm/unaligned.h"
+          # --- 4.19 preflight: every KernelSU include must resolve in this tree ---
+          incs=$(grep -rhoE '#include *<(linux|asm)/[A-Za-z0-9_/]+\\.h>' drivers/kernelsu 2>/dev/null | sed -E 's/.*<//; s/>$//' | sort -u || true)
+          missing=0
+          for h in $incs; do
+              if [ ! -f "include/$h" ] && [ ! -f "arch/arm64/include/$h" ]; then
+                  echo "::error::missing header for 4.19: $h"
+                  missing=$((missing + 1))
+              fi
+          done
+          echo "[preflight] unresolved includes: $missing"
+          if [ "$missing" -ne 0 ]; then
+              echo "[preflight] ABORT: $missing header(s) absent from this 4.19 tree"
+              exit 1
+          fi
           if [ -f drivers/kernelsu/Kbuild ] && ! grep -q 'Wno-error' drivers/kernelsu/Kbuild; then
               printf 'subdir-ccflags-y += -Wno-error\\nccflags-y += -Wno-error\\n' >> drivers/kernelsu/Kbuild
               echo "[compat] kernelsu: -Wno-error appended"
