@@ -324,5 +324,5 @@ jobs:
           TAG="cas-ultra-$(date +%Y%m%d%H%M)-${GITHUB_RUN_NUMBER}-${{ matrix.variant }}"
           gh release create "$TAG" artifacts/*.zip \
             --title "Xiaomi 10 Ultra (cas) / SukiSU-Ultra ${{ matrix.variant }}" \
-            --notes "Kernel: ${KERNEL_REPO}@${KERNEL_HEAD}; Root: liyafe1997/SukiSU-Ultra f4863b20 (author-adapted for this 4.19 tree); NoMount v2.3.1 integrated at fs/nomount (VFS path redirection, CONFIG_NOMOUNT=y); CONFIG_KPROBES=y; KSU_MANUAL_HOOK enabled; variant: ${{ matrix.variant }}; Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --notes "Kernel: ${KERNEL_REPO}@${KERNEL_HEAD}; Root: liyafe1997/SukiSU-Ultra f4863b20 (author-adapted for this 4.19 tree); KPM: CONFIG_KPM=y (selects KALLSYMS_ALL); hook: kprobe (CONFIG_KPROBES=y, manual hook deliberately off); NoMount v2.3.1 at fs/nomount (CONFIG_NOMOUNT=y); variant: ${{ matrix.variant }}; Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             --repo "$GITHUB_REPOSITORY"
